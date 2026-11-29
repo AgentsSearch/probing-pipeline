@@ -377,4 +377,15 @@ class ProbePipeline:
             testability_tier=estimate.testability_tier,
             probe_summary="; ".join(summaries) if summaries else "No probes executed",
             prior_influence=estimate.prior_influence,
+            prior_theta=prior.mu,
+            prior_sigma=prior.sigma,
+            scored_probes=[
+                {
+                    "probe_id": p.probe_id,
+                    "difficulty": p.estimated_difficulty,
+                    "discrimination": p.discrimination,
+                    "score": x,
+                }
+                for p, x in zip(scored_probes, observed_scores)
+            ],
         )

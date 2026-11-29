@@ -62,6 +62,9 @@ class RankedAgentOut(BaseModel):
     testability_tier: str
     probe_summary: str
     prior_influence: float
+    prior_theta: float | None = None
+    prior_sigma: float | None = None
+    scored_probes: list[dict] = Field(default_factory=list)
 
 
 class SubtaskOut(BaseModel):

@@ -181,3 +181,11 @@ class RankedAgent:
     testability_tier: str
     probe_summary: str
     prior_influence: float
+    # Prior before any probe, so calibration can compare prior and posterior
+    # on the same query-agent pairs.
+    prior_theta: float | None = None
+    prior_sigma: float | None = None
+    # Item parameters and outcome of each probe kept for scoring, so the
+    # posterior can be recomputed offline: {probe_id, difficulty,
+    # discrimination, score}.
+    scored_probes: list[dict[str, Any]] = field(default_factory=list)

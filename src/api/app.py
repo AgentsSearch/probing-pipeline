@@ -270,6 +270,9 @@ async def probe(request: ProbeRequest):
             testability_tier=ranked.testability_tier,
             probe_summary=ranked.probe_summary,
             prior_influence=ranked.prior_influence,
+            prior_theta=ranked.prior_theta,
+            prior_sigma=ranked.prior_sigma,
+            scored_probes=ranked.scored_probes,
         )
         rankings.append(ranked_out)
 
