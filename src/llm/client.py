@@ -22,6 +22,23 @@ logger = logging.getLogger(__name__)
 _DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent.parent / "config" / "default.yaml"
 
 
+def _load_config(config_path: str | Path | None = None) -> dict[str, Any]:
+    path = Path(config_path) if config_path else _DEFAULT_CONFIG_PATH
+    with open(path) as f:
+        return yaml.safe_load(f)
+
+
+def has_llm_section(section: str, config_path: str | Path | None = None) -> bool:
+    """True if the config has a non-empty section of this name."""
+    return bool(_load_config(config_path).get(section))
+
+
+def load_llm_section(config_path: str | Path | None = None, section: str = "llm") -> dict[str, Any]:
+    """Return one LLM section of the config, falling back to "llm"."""
+    raw = _load_config(config_path)
+    return raw.get(section) or raw["llm"]
+
+
 @dataclass
 class LLMCallRecord:
     """Record of a single LLM call for cost tracking."""
@@ -43,18 +60,22 @@ class LLMClient:
         api_key: API key for the provider.
         base_url: Provider endpoint URL.
         model: Model identifier string.
-        temperature: Sampling temperature (0 for deterministic).
+        temperature: Sampling temperature (0 for deterministic). None leaves it
+            out of the request, for models that accept only their default.
         max_retries: Maximum retry attempts on failure.
         timeout_seconds: Request timeout.
+        token_param: Name of the output-limit parameter. Some newer models take
+            ``max_completion_tokens`` instead of ``max_tokens``.
     """
 
     api_key: str
     base_url: str
     model: str
-    temperature: float = 0.0
+    temperature: float | None = 0.0
     max_retries: int = 3
     timeout_seconds: int = 30
     min_call_interval: float = 0.0  # seconds between calls (rate limit protection)
+    token_param: str = "max_tokens"
     call_log: list[LLMCallRecord] = field(default_factory=list, repr=False)
 
     def __post_init__(self) -> None:
@@ -66,17 +87,21 @@ class LLMClient:
         self._last_call_time: float = 0.0
 
     @classmethod
-    def from_config(cls, api_key: str, config_path: str | Path | None = None) -> LLMClient:
+    def from_config(
+        cls,
+        api_key: str,
+        config_path: str | Path | None = None,
+        section: str = "llm",
+    ) -> LLMClient:
         """Create an LLMClient from a YAML config file.
 
         Args:
             api_key: API key for the provider.
             config_path: Path to config YAML. Defaults to config/default.yaml.
+            section: Config section to read, e.g. "llm" or "grader". A missing
+                section falls back to "llm".
         """
-        path = Path(config_path) if config_path else _DEFAULT_CONFIG_PATH
-        with open(path) as f:
-            cfg = yaml.safe_load(f)["llm"]
-
+        cfg = load_llm_section(config_path, section)
         return cls(
             api_key=api_key,
             base_url=cfg["base_url"],
@@ -85,6 +110,7 @@ class LLMClient:
             max_retries=cfg.get("max_retries", 3),
             timeout_seconds=cfg.get("timeout_seconds", 30),
             min_call_interval=cfg.get("min_call_interval", 0.0),
+            token_param=cfg.get("token_param", "max_tokens"),
         )
 
     def complete(
@@ -129,9 +155,10 @@ class LLMClient:
                 kwargs: dict[str, Any] = {
                     "model": self.model,
                     "messages": messages,
-                    "temperature": self.temperature,
-                    "max_tokens": max_tokens,
+                    self.token_param: max_tokens,
                 }
+                if self.temperature is not None:
+                    kwargs["temperature"] = self.temperature
                 if json_mode:
                     kwargs["response_format"] = {"type": "json_object"}
 

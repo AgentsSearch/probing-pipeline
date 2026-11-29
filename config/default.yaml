@@ -7,6 +7,19 @@ llm:
   timeout_seconds: 30
   min_call_interval: 2.0  # seconds between calls (Cerebras free tier: 30 RPM)
 
+# Judge for probe outputs (grading: llm). Any OpenAI-compatible endpoint.
+# Without this section the grader uses the llm section above.
+# Example:
+# grader:
+#   provider: openai
+#   model: <model id>
+#   base_url: https://api.openai.com/v1
+#   api_key_env: GRADER_API_KEY
+#   temperature: null              # null: omit, for models that take only the default
+#   token_param: max_completion_tokens
+#   max_retries: 3
+#   timeout_seconds: 60
+
 probe:
   budget_per_agent: 2
   total_timeout_seconds: 30
