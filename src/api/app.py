@@ -25,13 +25,14 @@ from src.api.schemas import (
     TokenUsage,
     to_candidate_agent,
 )
-from src.llm.client import LLMClient
+from src.llm.client import LLMClient, has_llm_section, load_llm_section
 from src.models.integration import (
     ActionStep,
     ProbeExecutionResult,
     RetrievalResult,
 )
-from src.pipeline import PipelineConfig, ProbePipeline
+from src.pipeline import PRESETS, PipelineConfig, ProbePipeline
+from src.scoring.grader import LLMProbeGrader
 from src.tool_index.indexer import ToolIndexer, ToolRecord
 from src.tool_index.retriever import ToolRetriever
 
@@ -40,9 +41,47 @@ logger = logging.getLogger(__name__)
 _FIXTURES = Path(__file__).resolve().parent.parent.parent / "tests" / "fixtures"
 
 # Module-level state set during lifespan
-_pipeline: ProbePipeline | None = None
+_pipeline: ProbePipeline | None = None  # the default preset's pipeline
+_pipelines: dict[str, ProbePipeline] = {}
+_preset_errors: dict[str, str] = {}
+_default_preset: str = "march"
 _llm: LLMClient | None = None
+_grader_llm: LLMClient | None = None
 _ready: bool = False
+
+
+def _build_grader_llm(default_llm: LLMClient, config_path: str | Path | None = None) -> LLMClient:
+    """The judge client: the config's grader section, else the pipeline LLM."""
+    if not has_llm_section("grader", config_path):
+        return default_llm
+    cfg = load_llm_section(config_path, section="grader")
+    key_env = cfg.get("api_key_env", "GRADER_API_KEY")
+    key = os.environ.get(key_env)
+    if not key:
+        raise RuntimeError(f"{key_env} is not set")
+    return LLMClient.from_config(api_key=key, config_path=config_path, section="grader")
+
+
+def _coverage_overrides_from_env() -> dict:
+    """Prior sigma and discrimination for full_coverage. Set from the dev split."""
+    out = {}
+    for env, name in (("PRIOR_SIGMA_TIGHT", "prior_sigma_tight"),
+                      ("PRIOR_SIGMA_DIFFUSE", "prior_sigma_diffuse"),
+                      ("PROBE_DISCRIMINATION", "discrimination")):
+        if os.environ.get(env):
+            out[name] = float(os.environ[env])
+    return out
+
+
+def _select_pipeline(preset: str | None) -> tuple[str, ProbePipeline]:
+    """Pick the pipeline for a request's preset."""
+    if preset is None or (preset == _default_preset and preset not in _pipelines):
+        return _default_preset, _pipeline
+    pipe = _pipelines.get(preset)
+    if pipe is None:
+        reason = _preset_errors.get(preset, "not configured")
+        raise HTTPException(status_code=503, detail=f"Preset '{preset}' is not available: {reason}")
+    return preset, pipe
 
 
 def _build_index(servers_path: str | Path) -> tuple[str, int]:
@@ -136,7 +175,7 @@ async def _execute_probes(
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup: build FAISS index, init LLM client and pipeline."""
-    global _pipeline, _llm, _ready
+    global _pipeline, _llm, _grader_llm, _default_preset, _ready
 
     api_key = os.environ.get("CEREBRAS_API_KEY")
     if not api_key:
@@ -155,19 +194,43 @@ async def lifespan(app: FastAPI):
     probe_budget = int(os.environ.get("PROBE_BUDGET", "2"))
     total_timeout = int(os.environ.get("TOTAL_TIMEOUT", "30"))
 
-    _pipeline = ProbePipeline(
-        llm=_llm,
-        retriever=retriever,
-        config=PipelineConfig(probe_budget=probe_budget, total_timeout=total_timeout),
+    common = {"probe_budget": probe_budget, "total_timeout": total_timeout}
+
+    _pipelines.clear()
+    _preset_errors.clear()
+    _pipelines["march"] = ProbePipeline(
+        llm=_llm, retriever=retriever, config=PipelineConfig.march(**common),
     )
+    try:
+        _grader_llm = _build_grader_llm(_llm)
+        _pipelines["full_coverage"] = ProbePipeline(
+            llm=_llm,
+            retriever=retriever,
+            config=PipelineConfig.full_coverage(**common, **_coverage_overrides_from_env()),
+            grader=LLMProbeGrader(_grader_llm),
+        )
+    except Exception as e:  # missing grader key, bad override
+        _preset_errors["full_coverage"] = str(e)
+        logger.error("full_coverage preset unavailable: %s", e)
+
+    _default_preset = os.environ.get("PIPELINE_PRESET", "march")
+    if _default_preset not in PRESETS or _default_preset not in _pipelines:
+        logger.error("Default preset %r unavailable, using 'march'", _default_preset)
+        _default_preset = "march"
+    _pipeline = _pipelines[_default_preset]
     _ready = True
-    logger.info("Pipeline ready (budget=%d, timeout=%ds)", probe_budget, total_timeout)
+    logger.info(
+        "Pipeline ready (default preset=%s, presets=%s, budget=%d, timeout=%ds)",
+        _default_preset, sorted(_pipelines), probe_budget, total_timeout,
+    )
 
     yield
 
     _ready = False
     _pipeline = None
+    _pipelines.clear()
     _llm = None
+    _grader_llm = None
 
 
 app = FastAPI(
@@ -197,6 +260,7 @@ async def probe(request: ProbeRequest):
             detail="Pipeline not ready — check CEREBRAS_API_KEY is set",
         )
 
+    preset, pipeline = _select_pipeline(request.preset)
     t_start = time.monotonic()
 
     # Convert Pydantic models to dataclasses
@@ -209,11 +273,13 @@ async def probe(request: ProbeRequest):
 
     # Snapshot call_log length for per-request metrics
     log_start = len(_llm.call_log)
+    separate_grader = _grader_llm is not None and _grader_llm is not _llm
+    grader_log_start = len(_grader_llm.call_log) if separate_grader else 0
 
     # Run stages 1-4 in executor to avoid blocking the event loop
     loop = asyncio.get_running_loop()
     dag, agent_results = await loop.run_in_executor(
-        None, _pipeline.run_stages_1_to_4, retrieval_result
+        None, pipeline.run_stages_1_to_4, retrieval_result
     )
 
     # Build task_dag response
@@ -259,7 +325,7 @@ async def probe(request: ProbeRequest):
 
         # Score
         ranked = await loop.run_in_executor(
-            None, _pipeline.score_agent_results, result, exec_results
+            None, pipeline.score_agent_results, result, exec_results
         )
 
         ranked_out = RankedAgentOut(
@@ -292,12 +358,15 @@ async def probe(request: ProbeRequest):
 
     # Per-request token metrics
     request_calls = _llm.call_log[log_start:]
+    if separate_grader:
+        request_calls = request_calls + _grader_llm.call_log[grader_log_start:]
     input_tokens = sum(r.input_tokens for r in request_calls)
     output_tokens = sum(r.output_tokens for r in request_calls)
 
     total_time_ms = int((time.monotonic() - t_start) * 1000)
 
     return ProbeResponse(
+        preset=preset,
         rankings=rankings,
         task_dag=task_dag_out,
         agent_details=agent_details,

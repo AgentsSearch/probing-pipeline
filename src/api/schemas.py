@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 from src.models.integration import (
@@ -49,6 +51,10 @@ class CandidateAgentIn(BaseModel):
 class ProbeRequest(BaseModel):
     query: str = Field(min_length=1)
     candidates: list[CandidateAgentIn] = Field(min_length=1)
+    # Pipeline settings to use: "march" (the March 2026 runs) or
+    # "full_coverage" (task-level fallback, judge-graded probes).
+    # None uses the service default (PIPELINE_PRESET, default "march").
+    preset: Literal["march", "full_coverage"] | None = None
 
 
 # ── Response models ──
@@ -102,6 +108,7 @@ class TokenUsage(BaseModel):
 
 
 class ProbeResponse(BaseModel):
+    preset: str | None = None
     rankings: list[RankedAgentOut]
     task_dag: TaskDAGOut | None = None
     agent_details: list[AgentDetailOut]

@@ -164,6 +164,25 @@ All configuration lives in `config/default.yaml`:
 | `tool_index.embedding_model` | — | `all-MiniLM-L6-v2` | Embedding model for FAISS |
 | `tool_index.retrieval_k` | — | `20` | Candidates per subtask retrieval |
 | `validation.difficulty_tolerance` | — | `0.3` | Max probe/tool difficulty gap |
+| `grader` (optional) | — | absent | Judge model for probe outputs. Without it, grading uses `llm` |
+
+### Presets
+
+`PipelineConfig` has two named presets. The service picks one per request (`"preset"` in the request body) or from `PIPELINE_PRESET` (default `march`).
+
+| Setting | `march` | `full_coverage` |
+|---|---|---|
+| Task-level fallback probe when no tool aligns | off | on |
+| Probe score | 1 if the call returned without error | judge score in [0, 1] using the probe's rubric |
+| Prior sigma | 0.3 / 0.5 (config) | same, unless overridden |
+| Discrimination | each probe's own value | same, unless overridden |
+
+- `march` reproduces the March 2026 runs.
+- Fallback probes are tagged `origin: "fallback"` in `scored_probes`, so analysis can report them apart.
+- A grading failure discards the probe. It never counts as a pass or a fail.
+- Overrides for `full_coverage`: `PRIOR_SIGMA_TIGHT`, `PRIOR_SIGMA_DIFFUSE` and `PROBE_DISCRIMINATION`, or the matching `PipelineConfig` fields.
+- Choose prior sigma and discrimination on the experiment's dev split. Never tune them on the test split.
+- `full_coverage` needs a judge. With a `grader` section, set the key named by its `api_key_env`. Without one, the pipeline LLM grades.
 
 ## Supported LLM Providers
 

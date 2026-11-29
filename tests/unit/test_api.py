@@ -295,3 +295,82 @@ class TestProbeEndpoint:
             "candidates": [{"agent_id": "a", "score": 2.0}],
         })
         assert response.status_code == 422
+
+
+class TestPresets:
+    def test_default_preset_reported(self, test_client):
+        response = test_client.post("/probe", json={
+            "query": "q", "candidates": [{"agent_id": "a", "score": 0.5}],
+        })
+        assert response.status_code == 200
+        assert response.json()["preset"] == "march"
+
+    def test_explicit_default_preset_uses_default_pipeline(self, test_client, mock_pipeline):
+        response = test_client.post("/probe", json={
+            "query": "q", "candidates": [{"agent_id": "a", "score": 0.5}], "preset": "march",
+        })
+        assert response.status_code == 200
+        assert mock_pipeline.run_stages_1_to_4.called
+
+    def test_unavailable_preset_is_503(self, test_client):
+        import src.api.app as app_module
+
+        app_module._preset_errors["full_coverage"] = "GRADER_API_KEY is not set"
+        try:
+            response = test_client.post("/probe", json={
+                "query": "q", "candidates": [{"agent_id": "a", "score": 0.5}],
+                "preset": "full_coverage",
+            })
+        finally:
+            app_module._preset_errors.pop("full_coverage", None)
+        assert response.status_code == 503
+        assert "GRADER_API_KEY is not set" in response.json()["detail"]
+
+    def test_preset_routes_to_its_pipeline(self, test_client, mock_pipeline):
+        import src.api.app as app_module
+
+        app_module._pipelines["full_coverage"] = mock_pipeline
+        try:
+            response = test_client.post("/probe", json={
+                "query": "q", "candidates": [{"agent_id": "a", "score": 0.5}],
+                "preset": "full_coverage",
+            })
+        finally:
+            app_module._pipelines.pop("full_coverage", None)
+        assert response.status_code == 200
+        assert response.json()["preset"] == "full_coverage"
+
+    def test_unknown_preset_is_rejected(self, test_client):
+        response = test_client.post("/probe", json={
+            "query": "q", "candidates": [{"agent_id": "a", "score": 0.5}], "preset": "best",
+        })
+        assert response.status_code == 422
+
+
+def test_grader_llm_defaults_to_pipeline_llm(tmp_path, monkeypatch):
+    import src.api.app as app_module
+
+    cfg = tmp_path / "c.yaml"
+    cfg.write_text("llm: {base_url: http://a, model: m1}\n")
+    sentinel = object()
+    assert app_module._build_grader_llm(sentinel, cfg) is sentinel
+
+    cfg.write_text("llm: {base_url: http://a, model: m1}\n"
+                   "grader: {base_url: http://b, model: m2, api_key_env: TEST_GRADER_KEY}\n")
+    monkeypatch.delenv("TEST_GRADER_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="TEST_GRADER_KEY"):
+        app_module._build_grader_llm(sentinel, cfg)
+    monkeypatch.setenv("TEST_GRADER_KEY", "k")
+    client = app_module._build_grader_llm(sentinel, cfg)
+    assert client.model == "m2" and client.base_url == "http://b"
+
+
+def test_coverage_overrides_from_env(monkeypatch):
+    import src.api.app as app_module
+
+    monkeypatch.setenv("PRIOR_SIGMA_TIGHT", "1.0")
+    monkeypatch.setenv("PROBE_DISCRIMINATION", "2.5")
+    monkeypatch.delenv("PRIOR_SIGMA_DIFFUSE", raising=False)
+    assert app_module._coverage_overrides_from_env() == {
+        "prior_sigma_tight": 1.0, "discrimination": 2.5,
+    }
