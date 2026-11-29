@@ -75,8 +75,9 @@ def bayesian_update(
     posterior_mu = prior.mu + a * (observed_score - p) / posterior_precision
     posterior_sigma = 1.0 / math.sqrt(posterior_precision)
 
-    # Clamp mu to [0, 1]
-    posterior_mu = max(0.0, min(1.0, posterior_mu))
+    # No clamp here: the 2PL ability is unbounded, and clamping inside the
+    # sequence would feed a distorted mean into the next probe. score_agent
+    # reports the final estimate on [0, 1].
 
     logger.debug(
         "BIRT update: prior=(%.3f, %.3f) + probe(d=%.2f, a=%.2f, x=%.2f) "
@@ -133,8 +134,15 @@ def score_agent(
 
     confidence = 1.0 - current.sigma
 
+    # theta shares the [0, 1] scale of the prior and of probe difficulty.
+    # Downstream code blends it with cosine scores and bins it for
+    # calibration, so report it on [0, 1]. Clamp once, at the end.
+    theta = max(0.0, min(1.0, current.mu))
+    if theta != current.mu:
+        logger.debug("Final theta %.3f clamped to %.3f", current.mu, theta)
+
     estimate = PosteriorEstimate(
-        theta=current.mu,
+        theta=theta,
         sigma=current.sigma,
         confidence=max(0.0, confidence),
         n_probes=n_probes,

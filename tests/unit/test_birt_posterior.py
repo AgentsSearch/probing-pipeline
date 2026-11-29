@@ -66,8 +66,6 @@ _GRID = list(itertools.product(
 def test_single_update_matches_brute_force(mu, sigma, a, d, x):
     post = bayesian_update(GaussianPrior(mu=mu, sigma=sigma), _probe(d, a), x)
     bf_mean, bf_sd = _brute_force(mu, sigma, [(d, a, x)])
-    if not 0.0 <= bf_mean <= 1.0:
-        pytest.skip("exact mean leaves [0, 1]; the in-update clamp is handled separately")
     assert post.mu == pytest.approx(bf_mean, abs=0.03)
     assert post.sigma == pytest.approx(bf_sd, abs=0.015)
 
@@ -78,9 +76,8 @@ def test_two_probe_sequence_matches_brute_force(mu, sigma, x1, x2):
     probes = [_probe(0.4, 1.5, "P1"), _probe(0.7, 1.0, "P2")]
     est = score_agent(GaussianPrior(mu=mu, sigma=sigma), probes, [x1, x2])
     bf_mean, bf_sd = _brute_force(mu, sigma, [(0.4, 1.5, x1), (0.7, 1.0, x2)])
-    if not 0.0 <= bf_mean <= 1.0:
-        pytest.skip("exact mean leaves [0, 1]; the in-update clamp is handled separately")
-    assert est.theta == pytest.approx(bf_mean, abs=0.04)
+    # score_agent reports theta on [0, 1] (see test_birt_clamp.py)
+    assert est.theta == pytest.approx(min(1.0, max(0.0, bf_mean)), abs=0.04)
     assert est.sigma == pytest.approx(bf_sd, abs=0.02)
 
 
