@@ -3,9 +3,17 @@
 Model:
   P(correct | theta, d, a) = sigmoid(a * (theta - d))
 
+  p                   = sigmoid(a * (prior_mu - d))
   posterior_precision = (1/prior_sigma^2) + a^2 * p * (1-p)
-  posterior_mu = (prior_mu/prior_sigma^2 + a*(x-p)) / posterior_precision
-  posterior_sigma = 1 / sqrt(posterior_precision)
+  posterior_mu        = prior_mu + a*(x-p) / posterior_precision
+  posterior_sigma     = 1 / sqrt(posterior_precision)
+
+This is one Newton step on the log posterior from the prior mean (a Laplace
+approximation). An earlier version computed
+  posterior_mu = (prior_mu/prior_sigma^2 + a*(x-p)) / posterior_precision,
+which drops the term a^2 * p * (1-p) * prior_mu from the numerator. That
+shrank the mean towards zero by prior_precision / posterior_precision on every
+probe, whatever the outcome.
 
 Where:
   theta = agent capability (estimated)
@@ -64,7 +72,7 @@ def bayesian_update(
     info_gain = (a ** 2) * p * (1 - p)
     posterior_precision = prior_precision + info_gain
 
-    posterior_mu = (prior.mu * prior_precision + a * (observed_score - p)) / posterior_precision
+    posterior_mu = prior.mu + a * (observed_score - p) / posterior_precision
     posterior_sigma = 1.0 / math.sqrt(posterior_precision)
 
     # Clamp mu to [0, 1]
