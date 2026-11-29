@@ -56,8 +56,10 @@ def test_prior_and_probe_parameters_are_returned(pipeline_result):
     assert ranked.prior_theta == pytest.approx(prior.mu)
     assert ranked.prior_sigma == pytest.approx(prior.sigma)
     assert ranked.scored_probes == [
-        {"probe_id": "P1", "difficulty": 0.4, "discrimination": 1.5, "score": 1.0},
-        {"probe_id": "P2", "difficulty": 0.7, "discrimination": 1.0, "score": 0.0},
+        {"probe_id": "P1", "difficulty": 0.4, "discrimination": 1.5, "score": 1.0,
+         "origin": "aligned", "grade_reason": "call returned without error"},
+        {"probe_id": "P2", "difficulty": 0.7, "discrimination": 1.0, "score": 0.0,
+         "origin": "aligned", "grade_reason": "call failed: tool error"},
     ]
 
 

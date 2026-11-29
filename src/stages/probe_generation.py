@@ -10,6 +10,10 @@ Strategy: Discriminative Critical-Path (tiered)
   Tier 3: ANY subtask with match_type in {direct, partial, inferred} — relaxed fallback
   Within each tier: sort by difficulty descending, select top-N (N = budget)
   Sanity check: if all selected are high-difficulty and budget allows, add a low-difficulty probe
+
+Task-level fallback (off by default, so the March runs are unchanged):
+  If no tier selects a subtask, one LLM call plans probes from the whole query
+  and all of the server's tools. These probes carry origin="fallback".
 """
 
 from __future__ import annotations
@@ -34,12 +38,39 @@ _PROMPT_PATH = (
     / "probe_generation.txt"
 )
 
+_FALLBACK_PROMPT_PATH = _PROMPT_PATH.with_name("fallback_probe.txt")
+
 _HIGH_DIFFICULTY_THRESHOLD = 0.6
+
+# Limits on what the fallback prompt shows, so very large servers still fit.
+_FALLBACK_MAX_TOOLS = 60
+_FALLBACK_MAX_DESCRIPTION_CHARS = 300
+
+FALLBACK_SUBTASK_ID = "TASK"
 
 
 def _load_prompt_template() -> str:
     with open(_PROMPT_PATH) as f:
         return f.read()
+
+
+def _rubric_from_json(data: dict[str, Any]) -> list[RubricDimension]:
+    """Parse a probe rubric, with a two-dimension default if fewer are given."""
+    rubric = [
+        RubricDimension(
+            name=r["name"],
+            weight=float(r["weight"]),
+            criteria=r["criteria"],
+            pass_threshold=r["pass_threshold"],
+        )
+        for r in data.get("rubric", [])
+    ]
+    if len(rubric) < 2:
+        rubric = [
+            RubricDimension(name="correctness", weight=0.6, criteria="Output is factually correct", pass_threshold="No factual errors"),
+            RubricDimension(name="completeness", weight=0.4, criteria="Output addresses the full request", pass_threshold="All requested information present"),
+        ]
+    return rubric
 
 
 def _select_subtasks(
@@ -179,22 +210,7 @@ def _probe_from_llm(
         system="You are a probe generation engine. Return only valid JSON.",
     )
 
-    rubric = [
-        RubricDimension(
-            name=r["name"],
-            weight=float(r["weight"]),
-            criteria=r["criteria"],
-            pass_threshold=r["pass_threshold"],
-        )
-        for r in data.get("rubric", [])
-    ]
-
-    # Ensure at least 2 rubric dimensions
-    if len(rubric) < 2:
-        rubric = [
-            RubricDimension(name="correctness", weight=0.6, criteria="Output is factually correct", pass_threshold="No factual errors"),
-            RubricDimension(name="completeness", weight=0.4, criteria="Output addresses the full request", pass_threshold="All requested information present"),
-        ]
+    rubric = _rubric_from_json(data)
 
     return Probe(
         probe_id=f"P{probe_index}",
@@ -209,6 +225,92 @@ def _probe_from_llm(
     )
 
 
+def _fallback_probes(
+    query: str,
+    dag: TaskDAG,
+    server_tools: list[dict[str, Any]],
+    llm: LLMClient,
+    budget: int,
+    limitations: list[str] | None = None,
+) -> list[Probe]:
+    """Plan probes from the whole query and all of the server's tools.
+
+    Used when Stage 2 matched no tool to any subtask. One LLM call. Probes that
+    name a tool the server does not have are dropped.
+    """
+    tools = [t for t in server_tools if t.get("name")][:_FALLBACK_MAX_TOOLS]
+    if not tools or budget <= 0:
+        return []
+    by_name = {t["name"]: t for t in tools}
+
+    tools_data = [
+        {
+            "name": t["name"],
+            "description": (t.get("description") or "")[:_FALLBACK_MAX_DESCRIPTION_CHARS],
+            "parameter_schema": t.get("input_schema") or {},
+        }
+        for t in tools
+    ]
+    subtasks_data = [
+        {"id": n.id, "description": n.description, "capability": n.capability}
+        for n in dag.nodes
+    ]
+    known_limitations = "\n".join(f"- {lim}" for lim in limitations) if limitations else ""
+
+    with open(_FALLBACK_PROMPT_PATH) as f:
+        template = f.read()
+    prompt = (
+        template
+        .replace("{budget}", str(budget))
+        .replace("{query}", query)
+        .replace("{subtasks_json}", json.dumps(subtasks_data, indent=2))
+        .replace("{tools_json}", json.dumps(tools_data, indent=2))
+        .replace("{known_limitations}", known_limitations)
+    )
+
+    data = llm.complete_json(
+        prompt,
+        system="You are a probe generation engine. Return only valid JSON.",
+    )
+
+    node_ids = {n.id for n in dag.nodes}
+    probes: list[Probe] = []
+    seen: set[str] = set()
+    for item in data.get("probes", []) or []:
+        if len(probes) >= budget:
+            break
+        tool = item.get("tool")
+        if tool not in by_name:
+            logger.warning("Fallback planner named unknown tool %r, skipping", tool)
+            continue
+        arguments = item.get("arguments", {}) or {}
+        key = f"{tool}:{json.dumps(arguments, sort_keys=True)}"
+        if key in seen:
+            continue
+        target = item.get("targets_subtask")
+        if target not in node_ids:
+            target = FALLBACK_SUBTASK_ID
+        try:
+            probe = Probe(
+                probe_id=f"F{len(probes) + 1}",
+                targets_subtask=target,
+                tool=tool,
+                arguments=arguments,
+                estimated_difficulty=float(item.get("estimated_difficulty", dag.estimated_difficulty)),
+                discrimination=float(item.get("discrimination", 1.0)),
+                rubric=_rubric_from_json(item),
+                timeout_seconds=int(item.get("timeout_seconds", 30)),
+                priority=item.get("priority", "PRIMARY"),
+                origin="fallback",
+            )
+        except (ValueError, TypeError, KeyError) as e:
+            logger.warning("Fallback probe for %s rejected: %s", tool, e)
+            continue
+        seen.add(key)
+        probes.append(probe)
+    return probes
+
+
 def generate_probe_plan(
     query: str,
     dag: TaskDAG,
@@ -218,6 +320,8 @@ def generate_probe_plan(
     budget: int = 2,
     total_timeout: int = 30,
     limitations: list[str] | None = None,
+    fallback: bool = False,
+    server_tools: list[dict[str, Any]] | None = None,
 ) -> ProbePlan:
     """Generate a probe plan for a single agent.
 
@@ -230,6 +334,10 @@ def generate_probe_plan(
         budget: Maximum number of probes.
         total_timeout: Total wall-clock budget in seconds.
         limitations: Optional list of known agent limitations from LLM extraction.
+        fallback: If True and no subtask can be probed, plan task-level probes
+            from the whole query and ``server_tools``.
+        server_tools: All of the server's tools as dicts with ``name``,
+            ``description`` and ``input_schema``. Used only by the fallback.
 
     Returns:
         ProbePlan with 1-budget executable probes.
@@ -246,6 +354,21 @@ def generate_probe_plan(
             "No probeable subtasks for agent %s: %d alignments %s, %d/%d discriminative",
             alignment.agent_id, n_align, by_type, n_disc, len(dag.nodes),
         )
+        if fallback and server_tools:
+            probes = _fallback_probes(
+                query, dag, server_tools, llm, budget, limitations=limitations,
+            )
+            logger.info(
+                "Task-level fallback for %s: %d probes from %d tools",
+                alignment.agent_id, len(probes), len(server_tools),
+            )
+            return ProbePlan(
+                query=query,
+                agent_id=alignment.agent_id,
+                strategy="task_level_fallback",
+                probes=probes,
+                total_budget_seconds=total_timeout,
+            )
         return ProbePlan(
             query=query,
             agent_id=alignment.agent_id,

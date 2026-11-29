@@ -34,8 +34,14 @@ class Probe:
     rubric: list[RubricDimension]
     timeout_seconds: int
     priority: Literal["PRIMARY", "SECONDARY"]
+    # "aligned": planned for a subtask matched to a tool in Stage 2.
+    # "fallback": planned from the whole query and all of the server's tools,
+    # because Stage 2 matched no tool. Kept so analysis can split them out.
+    origin: Literal["aligned", "fallback"] = "aligned"
 
     def __post_init__(self) -> None:
+        if self.origin not in ("aligned", "fallback"):
+            raise ValueError(f"origin must be 'aligned' or 'fallback', got {self.origin!r}")
         if not 0.0 <= self.estimated_difficulty <= 1.0:
             raise ValueError(
                 f"estimated_difficulty must be in [0, 1], got {self.estimated_difficulty}"

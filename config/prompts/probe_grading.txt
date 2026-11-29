@@ -1,0 +1,28 @@
+You grade one tool call made to test an MCP server. Decide how well the output serves the subtask it was meant to test, as part of the user's query.
+
+## Instructions
+
+Score from 0 to 1:
+- 1.0: the output is correct, relevant and complete for the subtask.
+- 0.5: partly useful: relevant but incomplete, or complete but partly wrong.
+- 0.0: empty, an error message, off-topic, or plainly wrong.
+
+Use the rubric if one is given: score each dimension against its pass threshold and combine them with the weights. Judge only the output shown. Do not reward a long or confident output for its own sake. An output that only says the call worked, with no content, scores 0.
+
+Return a JSON object:
+
+{"score": <float 0-1>, "reason": "<one or two sentences>"}
+
+## Context
+
+User query: {query}
+Subtask under test: {subtask}
+Tool: {tool}
+Arguments:
+{arguments_json}
+
+Rubric:
+{rubric_json}
+
+Tool output:
+{output}

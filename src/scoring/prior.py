@@ -49,6 +49,8 @@ def construct_prior(
     community_rating: float | None = None,
     documentation_quality: float | None = None,
     config_path: str | Path | None = None,
+    sigma_tight: float | None = None,
+    sigma_diffuse: float | None = None,
 ) -> GaussianPrior:
     """Construct a Gaussian prior for agent capability from metadata signals.
 
@@ -59,6 +61,10 @@ def construct_prior(
         community_rating: Community rating (e.g. 0-5 stars), if available.
         documentation_quality: Documentation quality score (0-1), if available.
         config_path: Path to config YAML. Defaults to config/default.yaml.
+        sigma_tight: Prior sigma with 3+ signals. None uses the config value
+            (0.3, the March setting).
+        sigma_diffuse: Prior sigma with fewer signals. None uses the config
+            value (0.5, the March setting).
 
     Returns:
         GaussianPrior with weighted mean and appropriate sigma.
@@ -103,7 +109,9 @@ def construct_prior(
     mu = max(0.05, min(0.95, mu))
 
     # Sigma depends on how many signals we have
-    sigma = cfg["prior_sigma_tight"] if signal_count >= 3 else cfg["prior_sigma_diffuse"]
+    tight = cfg["prior_sigma_tight"] if sigma_tight is None else sigma_tight
+    diffuse = cfg["prior_sigma_diffuse"] if sigma_diffuse is None else sigma_diffuse
+    sigma = tight if signal_count >= 3 else diffuse
 
     prior = GaussianPrior(mu=mu, sigma=sigma)
 

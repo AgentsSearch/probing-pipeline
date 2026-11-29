@@ -11,10 +11,11 @@ Flow:
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from src.llm.client import LLMClient
 from src.models.alignment import AlignmentMap
@@ -30,6 +31,7 @@ from src.models.scoring import PosteriorEstimate
 from src.models.task import TaskDAG
 from src.scoring.birt import score_agent
 from src.scoring.confidence import assess_confidence
+from src.scoring.grader import GradingError, LLMProbeGrader, ProbeGrader, SuccessGrader
 from src.scoring.prior import construct_prior
 from src.stages.probe_generation import generate_probe_plan
 from src.stages.probe_validation import validate_plan
@@ -60,6 +62,7 @@ class AgentPipelineResult:
     validated_plan: ProbePlan | None = None
     execution_results: list[ProbeExecutionResult] = field(default_factory=list)
     estimate: PosteriorEstimate | None = None
+    dag: TaskDAG | None = None
     error_code: str | None = None
     error_detail: str | None = None
     timings: dict[str, float] = field(default_factory=dict)  # stage -> seconds
@@ -67,13 +70,54 @@ class AgentPipelineResult:
 
 @dataclass
 class PipelineConfig:
-    """Configuration for the pipeline run."""
+    """Configuration for the pipeline run.
+
+    The defaults reproduce the March 2026 runs. ``PipelineConfig.full_coverage()``
+    gives the settings for the execution-labelled experiment.
+
+    Prior sigma and discrimination: None keeps the March behaviour (sigma from
+    config/default.yaml, discrimination from each probe). The new experiment
+    chooses these on its dev split, never on the test split.
+    """
 
     probe_budget: int = 2
     total_timeout: int = 30
     min_interaction_confidence: float = 0.5
     difficulty_tolerance: float = 0.3
     min_rubric_dimensions: int = 2
+    # Added 29 Nov 2026 for probe coverage.
+    fallback_probe: bool = False
+    grading: Literal["success", "llm"] = "success"
+    prior_sigma_tight: float | None = None
+    prior_sigma_diffuse: float | None = None
+    discrimination: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.grading not in ("success", "llm"):
+            raise ValueError(f"grading must be 'success' or 'llm', got {self.grading!r}")
+        for name in ("prior_sigma_tight", "prior_sigma_diffuse", "discrimination"):
+            value = getattr(self, name)
+            if value is not None and value <= 0:
+                raise ValueError(f"{name} must be positive, got {value}")
+
+    @classmethod
+    def march(cls, **overrides: Any) -> PipelineConfig:
+        """The settings behind the March 2026 numbers."""
+        return cls(**overrides)
+
+    @classmethod
+    def full_coverage(cls, **overrides: Any) -> PipelineConfig:
+        """Task-level fallback on and judge-graded probes.
+
+        Prior sigma and discrimination stay at the March values unless
+        overridden. Set them from the dev split only.
+        """
+        settings: dict[str, Any] = {"fallback_probe": True, "grading": "llm"}
+        settings.update(overrides)
+        return cls(**settings)
+
+
+PRESETS = {"march": PipelineConfig.march, "full_coverage": PipelineConfig.full_coverage}
 
 
 class ProbePipeline:
@@ -84,6 +128,8 @@ class ProbePipeline:
         retriever: Initialised ToolRetriever with loaded FAISS index.
         template_library: Optional TemplateLibrary for probe template cache.
         config: Pipeline configuration.
+        grader: Scores each executed probe. If None, ``config.grading`` picks
+            ``SuccessGrader`` (March) or ``LLMProbeGrader`` on ``llm``.
     """
 
     def __init__(
@@ -92,11 +138,33 @@ class ProbePipeline:
         retriever: ToolRetriever,
         template_library: TemplateLibrary | None = None,
         config: PipelineConfig | None = None,
+        grader: ProbeGrader | None = None,
     ) -> None:
         self.llm = llm
         self.retriever = retriever
         self.template_library = template_library
         self.config = config or PipelineConfig()
+        if grader is None:
+            if self.config.grading == "llm":
+                if llm is None:
+                    raise ValueError("grading='llm' needs an LLM client or an explicit grader")
+                grader = LLMProbeGrader(llm)
+            else:
+                grader = SuccessGrader()
+        self.grader = grader
+
+    def _server_tools(self, agent: CandidateAgent) -> list[dict[str, Any]]:
+        """All of the agent's tools: inline tools first, else the tool index."""
+        if agent.tools:
+            return [
+                {"name": t.name, "description": t.description, "input_schema": t.input_schema}
+                for t in agent.tools
+            ]
+        return [
+            {"name": r.tool_name, "description": r.description, "input_schema": r.parameter_schema}
+            for r in (getattr(self.retriever, "tools", None) or [])
+            if r.server_id == agent.agent_id
+        ]
 
     def run_stage_1(self, query: str) -> tuple[TaskDAG | None, float]:
         """Run Stage 1: Task Analysis.
@@ -184,7 +252,8 @@ class ProbePipeline:
         self, dag: TaskDAG, agent: CandidateAgent
     ) -> AgentPipelineResult:
         """Run Stages 2-4 for a single agent with per-stage timing."""
-        result = AgentPipelineResult(agent=agent)
+        result = AgentPipelineResult(agent=agent, dag=dag)
+        server_tools = self._server_tools(agent) if self.config.fallback_probe else []
 
         # Build ephemeral FAISS index for inline tools (discarded after this method)
         extra_index = None
@@ -255,6 +324,8 @@ class ProbePipeline:
                 budget=self.config.probe_budget,
                 total_timeout=self.config.total_timeout,
                 limitations=limitations,
+                fallback=self.config.fallback_probe,
+                server_tools=server_tools,
             )
         except Exception as e:
             logger.error("Stage 3 failed for %s: %s", agent.agent_id, e)
@@ -273,6 +344,10 @@ class ProbePipeline:
                 for a in result.alignment.alignments
                 if a.tool_parameter_schema
             } if result.alignment else {}
+            # Fallback probes use tools outside the alignment map.
+            if any(p.origin == "fallback" for p in result.probe_plan.probes):
+                for t in server_tools:
+                    tool_schemas.setdefault(t["name"], t["input_schema"] or {})
 
             validated, _validation_results = validate_plan(
                 result.probe_plan,
@@ -320,7 +395,12 @@ class ProbePipeline:
             arena_elo=agent.arena_elo,
             community_rating=agent.community_rating,
             documentation_quality=agent.documentation_quality,
+            sigma_tight=self.config.prior_sigma_tight,
+            sigma_diffuse=self.config.prior_sigma_diffuse,
         )
+        plan = agent_result.validated_plan
+        dag = agent_result.dag
+        query = plan.query if plan else (dag.query if dag else "")
 
         # Filter execution results by interaction confidence
         probes = agent_result.validated_plan.probes if agent_result.validated_plan else []
@@ -328,6 +408,7 @@ class ProbePipeline:
 
         scored_probes = []
         observed_scores = []
+        grade_reasons = []
         summaries = []
 
         for exec_result in execution_results:
@@ -343,12 +424,28 @@ class ProbePipeline:
             probe = probe_map.get(exec_result.probe_id)
             if probe is None:
                 continue
+            if self.config.discrimination is not None:
+                probe = dataclasses.replace(probe, discrimination=self.config.discrimination)
 
-            # For MVP: binary scoring based on success flag
-            # TODO: replace with LLM judge for rubric-based partial credit
-            score = 1.0 if exec_result.success else 0.0
+            node = dag.get_node(probe.targets_subtask) if dag else None
+            subtask = node.description if node else "the query as a whole"
+            error = None if exec_result.success else (exec_result.error_info or "call unsuccessful")
+            try:
+                grade = self.grader.grade(
+                    query, subtask, probe.tool, probe.arguments, exec_result.output,
+                    error=error, rubric=probe.rubric,
+                )
+            except GradingError as e:
+                logger.warning(
+                    "Discarding result for %s/%s: grading failed: %s",
+                    agent.agent_id, exec_result.probe_id, e,
+                )
+                summaries.append(f"{exec_result.probe_id}: discarded (grading failed)")
+                continue
+            score = grade.score
             scored_probes.append(probe)
             observed_scores.append(score)
+            grade_reasons.append(grade.reason)
             status = "PASS" if score >= 0.5 else "FAIL"
             summaries.append(f"{probe.probe_id}: {status}")
 
@@ -385,7 +482,9 @@ class ProbePipeline:
                     "difficulty": p.estimated_difficulty,
                     "discrimination": p.discrimination,
                     "score": x,
+                    "origin": p.origin,
+                    "grade_reason": reason,
                 }
-                for p, x in zip(scored_probes, observed_scores)
+                for p, x, reason in zip(scored_probes, observed_scores, grade_reasons)
             ],
         )
