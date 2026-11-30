@@ -127,8 +127,15 @@ def _validate_schema(
     return errors
 
 
-def _type_matches(value: Any, json_type: str) -> bool:
-    """Check if a Python value matches a JSON schema type."""
+def _type_matches(value: Any, json_type: Any) -> bool:
+    """Check if a Python value matches a JSON schema type.
+
+    ``json_type`` may be a list of types (a union such as ``["string", "null"]``); the value then has to match one.
+    """
+    if isinstance(json_type, list):
+        return not json_type or any(_type_matches(value, t) for t in json_type)
+    if json_type == "null":
+        return value is None
     type_map = {
         "string": str,
         "integer": int,
@@ -137,6 +144,8 @@ def _type_matches(value: Any, json_type: str) -> bool:
         "array": list,
         "object": dict,
     }
+    if not isinstance(json_type, str):
+        return True
     expected = type_map.get(json_type)
     if expected is None:
         return True

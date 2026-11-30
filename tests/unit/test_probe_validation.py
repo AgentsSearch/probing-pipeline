@@ -189,3 +189,16 @@ class TestValidatePlan:
         validated, results = validate_plan(plan)
         assert len(validated.probes) == 2
         assert all(r.valid for r in results)
+
+
+def test_type_matches_accepts_union_types():
+    """A JSON schema 'type' may be a list (a union). It used to crash with "unhashable type: 'list'"."""
+    from src.stages.probe_validation import _type_matches
+
+    assert _type_matches("abc", ["string", "null"])
+    assert _type_matches(None, ["string", "null"])
+    assert not _type_matches(3, ["string", "null"])
+    assert _type_matches(2.5, ["number"])
+    assert _type_matches({"a": 1}, [])  # an empty union constrains nothing
+    assert _type_matches(None, "null") and not _type_matches(0, "null")
+    assert _type_matches("x", {"weird": "schema"})  # unknown shapes are not rejected
